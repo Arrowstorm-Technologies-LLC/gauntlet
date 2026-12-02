@@ -35,6 +35,9 @@ path = '''(^|/)\.signing-secret$'''
 regex = '''[A-Za-z0-9_\-+/=]{32,}'''
 
 # --- known, deliberate findings -------------------------------------------------
+# Every rule needs `reason` plus at least one matching key: tool, category, rule, path, title, severity.
+# Unknown keys (a typo such as `tol`) stop the scan with exit 2, and a rule that would match every finding
+# warns. `expires` is optional.
 [[accept]]
 tool = "gitleaks"
 rule = "myapp-shared-secret"

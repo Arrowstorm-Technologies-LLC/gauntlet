@@ -100,7 +100,7 @@ You can also run it without installing: `python3 bin/gauntlet scan ...`.
 
 ```
 gauntlet scan TARGET [--source DIR] [--name N] [--config FILE] [--mode source|binary]
-                     [--only a,b] [--skip a,b] [--deep] [--fail-on SEV] [--strict]
+                     [--only a,b] [--skip a,b] [--deep] [--fail-on SEV] [--lenient]
                      [--out DIR] [--open]
 gauntlet setup [--no-sonar] [--rebuild]
 gauntlet update                  # refresh Semgrep rules, Trivy DB, YARA rules, ClamAV signatures
@@ -123,7 +123,8 @@ Scan flags:
 | `--skip a,b` | Skip these stages (merged with `skip` in the config). |
 | `--deep` | Also run capa capability analysis on the primary executables (slow). |
 | `--fail-on SEV` | Exit 1 if an open (non-accepted) finding is at or above `critical`, `high`, `medium` or `low`. Overrides `fail_on` in the config. |
-| `--strict` | Exit 3 if any stage failed (a crashed or unreachable scanner). |
+| `--lenient` | Opt out of the default gate: exit 0 even if a stage failed or the scan was incomplete (both are still reported, and a note is printed). |
+| `--strict` | Accepted for compatibility; a no-op since 0.2.0, because failed or incomplete stages now exit 3 by default. Cannot be combined with `--lenient`. |
 | `--out DIR` | Write the run to this directory instead of the default run location. |
 | `--open` | Open `report.html` in a browser when done. |
 
@@ -135,7 +136,7 @@ Examples (output is illustrative; counts and titles depend on the target):
 
 ```
 $ gauntlet scan ~/projects/thing --fail-on high
-gauntlet 0.1.2 · thing · source · /home/me/projects/thing
+gauntlet 0.2.0 · thing · source · /home/me/projects/thing
   config none
   run    /home/me/.local/share/gauntlet/runs/thing/20260101-120000
   ...
@@ -147,7 +148,7 @@ gauntlet 0.1.2 · thing · source · /home/me/projects/thing
 $ echo $?
 1
 
-$ gauntlet scan dist/app-v1.2.exe --source . --deep --fail-on high --strict   # a release gate
+$ gauntlet scan dist/app-v1.2.exe --source . --deep --fail-on high   # a release gate
 $ gauntlet scan ./build --only policy,yara,clamav                             # just the artifact checks
 $ gauntlet scan . --skip sonar --out /tmp/run1                                # fixed output dir, no SonarQube
 ```
@@ -156,14 +157,21 @@ $ gauntlet scan . --skip sonar --out /tmp/run1                                # 
 
 | Code | Meaning |
 |---|---|
-| `0` | Scan finished; nothing at or above `--fail-on` (or no `--fail-on` given) |
-| `1` | An open finding at or above `--fail-on` (or `fail_on` in the config) |
-| `2` | Usage or setup error: missing target, unknown stage, no container engine, SonarQube not bootstrapped |
-| `3` | At least one stage failed and `--strict` was given (a failing `--fail-on` check takes precedence and returns 1) |
+| `0` | Scan complete: every stage that applied succeeded, nothing was skipped for size or timeout, and nothing is at or above `--fail-on` (or no `--fail-on` given) |
+| `1` | An open finding at or above `--fail-on` (or `fail_on` in the config). Takes precedence over 3 |
+| `2` | Usage or configuration error, nothing was scanned: missing target or config file, unreadable TOML, a malformed `[[accept]]` rule, unknown stage, no container engine, SonarQube not bootstrapped |
+| `3` | The scan failed or is incomplete: at least one stage failed (crashed, timed out, scanner unreachable, unexpected exception) or reported a coverage gap (files skipped for size, scanner timeouts, unscannable files). This is the default since 0.2.0; `--lenient` turns it into 0 |
+| `4` | Internal error in gauntlet itself (a bug, not a scan result). The traceback goes to stderr. Please report it |
 | `130` | Interrupted |
 
-Stage failures are otherwise non-fatal: the stage is marked `failed` in the report with its error, the logs
-are kept, and the rest of the pipeline still runs.
+A failing stage never aborts the rest of the pipeline: it is marked `failed` in the report with its error
+(unexpected exceptions also leave `logs/<stage>.traceback`), the logs are kept, and the other stages still run.
+An **incomplete** scan is one where a stage ran but did not cover everything: Semgrep skipped files over its
+2 MB limit or hit a timeout, Gitleaks skipped files over 20 MB, YARA could not read files, capa failed, or the
+unpacker reported a warning (such as the depth limit). These show as an `INCOMPLETE SCAN` banner in
+`report.md` and `report.html`, in the console summary, and in `findings.json` (`complete`, `failed_stages`,
+`incomplete`). A clean count from an incomplete scan is not a clean result, so the default gate refuses to
+call it one.
 
 ## Output layout
 
@@ -190,10 +198,13 @@ directory.
 ```json
 {
   "meta":     { "name": "...", "target": "...", "mode": "source|binary", "source": "...",
-                "started": "2026-01-01 12:00:00", "duration": "3.4 min", "version": "0.1.2",
+                "started": "2026-01-01 12:00:00", "duration": "3.4 min", "version": "0.2.0",
                 "config": "path or empty", "deep": false, "images": {"semgrep": "..."}, "tools_image": "..." },
   "summary":  { "critical": 0, "high": 2, "medium": 7, "low": 11, "info": 0 },
   "accepted": 1,
+  "complete": true,
+  "failed_stages": [],
+  "incomplete": [ "coverage gaps, e.g. files skipped for size" ],
   "stages":   [ { "name": "semgrep", "status": "ok|failed|skipped", "findings": 4, "seconds": 41.2, "error": "only when failed or skipped" } ],
   "notes":    [ "free-form lines, e.g. SonarQube quality gate summary" ],
   "warnings": [ "expired or unused accept rules" ],
@@ -208,6 +219,8 @@ directory.
 }
 ```
 
+- `complete` is false when any stage failed or `incomplete` is non-empty; `incomplete` lists what was not
+  covered. Treat a `complete: false` document as a scan that did not finish the job.
 - `summary` counts only open (non-accepted) findings. The top-level `accepted` is the number of findings
   matched by an `[[accept]]` rule; on each finding, `accepted` holds that rule's reason, or an empty string
   when the finding is open.
@@ -242,8 +255,8 @@ project_key = "thing"
 [sonar.properties]                      # passed through as -Dkey=value to sonar-scanner
 "sonar.python.version" = "3.12"
 
-[[accept]]                              # known, deliberate findings; reason is required
-tool = "gitleaks"                       # optional globs: tool, category, rule, path, title, severity
+[[accept]]                              # known, deliberate findings; reason + at least one matching key are required
+tool = "gitleaks"                       # matching keys (globs): tool, category, rule, path, title, severity
 path = "web/sw.js"                      # path may be a list
 reason = "cache-bust token, not a credential"
 expires = 2027-01-01                    # optional; expired accepts stop applying and warn
@@ -262,6 +275,16 @@ id = "my-raw-secret-file"
 path = '''(^|/)\.signing-secret$'''
 regex = '''[A-Za-z0-9_\-]{32,}'''
 ```
+
+Accept rules are validated before anything runs, and a bad one stops the scan with exit 2 and a message that
+names the rule and the key:
+
+- A rule needs `reason` and at least one matching key (`tool`, `category`, `rule`, `path`, `title`,
+  `severity`). A rule with only a reason would accept every finding, so it is rejected.
+- Unknown keys are an error, with a "did you mean" hint for near misses (`tol` gives `tool`). Before 0.2.0 a
+  misspelled key was ignored, which silently turned the rule into one that matched more than intended.
+- Values must be strings or lists of strings; `expires` must be a date.
+- A rule whose patterns are all wildcards, or that matches every finding in a scan, produces a loud warning.
 
 Accepted findings stay in the report (hidden by default in the HTML, with their reason shown). An accept
 rule that matches nothing, or has expired, is reported as a warning so stale rules get cleaned up. Globs
@@ -335,7 +358,7 @@ result, with no library API to link against:
 ```python
 import json, subprocess
 p = subprocess.run(["gauntlet", "scan", target, "--out", outdir, "--fail-on", "high", "--skip", "sonar"])
-# p.returncode: 0 clean, 1 findings at/above threshold, 2 usage/setup error, 3 failed stage (with --strict)
+# p.returncode: 0 clean, 1 findings at/above threshold, 2 usage/config error, 3 failed or incomplete scan, 4 internal error
 doc = json.load(open(f"{outdir}/findings.json"))
 open_findings = [f for f in doc["findings"] if not f["accepted"]]
 ```
@@ -345,12 +368,30 @@ Use `--out` for a predictable result path, and `findings.json` as the stable int
 ## Tests
 
 ```
-python3 -m unittest discover -s tests     # host-side unit tests, standard library only, no containers
+python3 -m unittest discover -s tests     # unit + pipeline tests (stub stages, fake container engine), stdlib only
 gauntlet selftest                          # needs the images: scans tests/fixtures/vulnapp
 ```
 
 `tests/fixtures/vulnapp` is vulnerable on purpose (SQL injection, command injection, a vulnerable
 dependency, a sample secret, an insecure Dockerfile). Do not deploy it.
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md). Version 0.2.0 changes the default exit behaviour: a failed or incomplete
+scan now exits 3 unless you pass `--lenient`; malformed accept rules are rejected with exit 2; internal
+errors exit 4 instead of looking like findings; and the pipeline now has real tests. Pipelines that relied on
+exit 0 despite a crashed stage should add `--lenient` or fix the stage.
+
+## Roadmap: known remaining work
+
+These are not done yet, and nothing above should be read as claiming them:
+
+- Container hardening for the scanner containers: no network (`--network none`) for ClamAV, Semgrep,
+  Gitleaks and Trivy where possible, dropped capabilities, read-only root filesystems, resource limits, and
+  image digests instead of tags.
+- Deduplication of findings reported by more than one tool.
+- Severity calibration across tools.
+- More Semgrep rule packs beyond `p/default`.
 
 ## Limitations
 
