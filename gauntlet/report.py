@@ -13,10 +13,13 @@ SEV_LABEL = {"critical": "Critical", "high": "High", "medium": "Medium", "low": 
 
 
 def write_all(run_dir: Path, meta: dict, findings: list[Finding], stages: list[dict], notes: list[str],
-              warnings: list[str]) -> dict:
+              warnings: list[str], incomplete: list[str] | None = None) -> dict:
     findings = sorted(findings, key=sort_key)
     summary = counts(findings)
+    incomplete = list(incomplete or [])
+    failed = [s["name"] for s in stages if s["status"] == "failed"]
     doc = {"meta": meta, "summary": summary, "accepted": sum(1 for f in findings if f.accepted),
+           "complete": not failed and not incomplete, "failed_stages": failed, "incomplete": incomplete,
            "stages": stages, "notes": notes, "warnings": warnings, "findings": [f.to_dict() for f in findings]}
     (run_dir / "findings.json").write_text(json.dumps(doc, indent=1, default=str))
     (run_dir / "report.md").write_text(_markdown(doc))
@@ -26,6 +29,28 @@ def write_all(run_dir: Path, meta: dict, findings: list[Finding], stages: list[d
 
 def _loc(f: dict) -> str:
     return f["path"] + (f":{f['line']}" if f.get("line") else "")
+
+
+def _md_banner(doc: dict) -> list[str]:
+    if doc.get("complete", True):
+        return []
+    out = ["> **INCOMPLETE SCAN: do not read the counts above as a clean result.**"]
+    if doc.get("failed_stages"):
+        out.append(f"> Failed stages (no results from them): {', '.join(doc['failed_stages'])}")
+    out += [f"> Not covered: {m}" for m in doc.get("incomplete", [])]
+    return out + [""]
+
+
+def _html_banner(doc: dict) -> str:
+    if doc.get("complete", True):
+        return ""
+    e = html.escape
+    items = ""
+    if doc.get("failed_stages"):
+        items += f"<li>Failed stages (no results from them): {e(', '.join(doc['failed_stages']))}</li>"
+    items += "".join(f"<li>Not covered: {e(m)}</li>" for m in doc.get("incomplete", []))
+    return ('<div class="banner"><b>INCOMPLETE SCAN</b>: do not read the counts below as a clean result.'
+            f"<ul>{items}</ul></div>")
 
 
 def _markdown(doc: dict) -> str:
@@ -39,6 +64,7 @@ def _markdown(doc: dict) -> str:
             "| " + " | ".join(SEV_LABEL[s] for s in SEVERITIES) + " | Accepted |",
             "|" + "---|" * (len(SEVERITIES) + 1),
             "| " + " | ".join(str(doc["summary"][s]) for s in SEVERITIES) + f" | {doc['accepted']} |", "",
+            *_md_banner(doc),
             "## Stages", "", "| Stage | Status | Findings | Time |", "|---|---|---|---|"]
     for s in doc["stages"]:
         out.append(f"| {s['name']} | {s['status']}{': ' + s['error'] if s.get('error') else ''} | {s['findings']} | {s['seconds']:.0f}s |")
@@ -89,6 +115,7 @@ tr.d{display:none}tr.d.open{display:table-row}.wrap{overflow-x:auto}
 input[type=search]{flex:1;min-width:180px;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--fg)}
 .status-ok{color:var(--ok)}.status-failed{color:var(--critical)}.status-skipped{color:var(--muted)}ul{padding-left:20px}
 a{color:var(--low)}
+.banner{border:2px solid var(--critical);border-radius:10px;padding:10px 14px;margin:14px 0;background:var(--card)}.banner b{color:var(--critical)}
 """
 
 JS = """
@@ -131,6 +158,7 @@ def _html(doc: dict) -> str:
 <title>gauntlet: {e(m['name'])}</title><style>{CSS}</style></head><body><main>
 <h1>gauntlet: {e(m['name'])}</h1>
 <div class="meta"><code>{e(m['target'])}</code> ({e(m['mode'])}){source}<br>{e(m['started'])} · {e(m['duration'])} · gauntlet {e(m['version'])} · config {e(m.get('config') or 'none')}</div>
+{_html_banner(doc)}
 <div class="tiles">{tiles}</div>
 <h2>Stages</h2><div class="wrap"><table><tr><th>Stage</th><th>Status</th><th>Findings</th><th>Time</th></tr>{stages}</table></div>
 {'<h2>Notes</h2><ul>' + notes + '</ul>' if notes else ''}

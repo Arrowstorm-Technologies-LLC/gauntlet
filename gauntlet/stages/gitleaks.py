@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 
 from .. import dockerutil as d
@@ -36,7 +37,7 @@ def _config(ctx: Run, root) -> str:
 def _scan(ctx: Run, root, mode: str) -> list[dict]:
     out = ctx.raw / f"gitleaks-{root.label}-{mode}.json"
     args = [mode, root.path, "--config", _config(ctx, root), "--report-format", "json", "--report-path", out,
-            "--redact=85", "--no-banner", "--exit-code", "0", "--log-level", "warn", "--max-target-megabytes", "20"]
+            "--redact=85", "--no-banner", "--exit-code", "0", "--log-level", "warn", "--max-target-megabytes", str(MAX_TARGET_MB)]
     proc = d.run(IMAGES["gitleaks"], args, ro=[root.path], rw=[ctx.raw, ctx.run_dir],
                  log_path=ctx.logs / "gitleaks.log", timeout=3600)
     if proc.returncode != 0 or not out.exists():
@@ -44,9 +45,32 @@ def _scan(ctx: Run, root, mode: str) -> list[dict]:
     return json.loads(out.read_text() or "[]")
 
 
+MAX_TARGET_MB = 20
+
+
+def oversized_files(root_path, limit_mb: int | None = None) -> list[str]:
+    """Files gitleaks skips for size (--max-target-megabytes), so the report can say they were not checked."""
+    limit_mb = MAX_TARGET_MB if limit_mb is None else limit_mb
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root_path):
+        dirnames[:] = [x for x in dirnames if x != ".git"]
+        for name in filenames:
+            p = os.path.join(dirpath, name)
+            try:
+                if os.path.isfile(p) and not os.path.islink(p) and os.path.getsize(p) > limit_mb * 1024 * 1024:
+                    out.append(p)
+            except OSError:
+                continue
+    return out
+
+
 def run(ctx: Run) -> list[Finding]:
     findings = []
     for root in ctx.roots():
+        big = [p for p in oversized_files(root.path) if not ctx.excluded(ctx.rel(p, root.path))]
+        if big:
+            ctx.mark_incomplete(f"gitleaks ({root.label}): {len(big)} file(s) over {MAX_TARGET_MB} MB not scanned "
+                                f"for secrets, e.g. {ctx.rel(big[0], root.path)}")
         results = []
         if root.kind == "source" and (root.path / ".git").exists():
             results += [(r, "history") for r in _scan(ctx, root, "git")]

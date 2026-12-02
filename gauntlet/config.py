@@ -6,7 +6,11 @@ import os
 import tomllib
 from pathlib import Path
 
-VERSION = "0.1.2"
+VERSION = "0.2.0"
+
+
+class ConfigError(Exception):
+    """Bad user configuration (config file, accept rules). The CLI reports it and exits 2."""
 
 # Every container image is pinned. Bump here, then `gauntlet setup` pulls them.
 IMAGES = {
@@ -71,8 +75,11 @@ def load_target_config(name: str, src_dir: Path | None, explicit: Path | None) -
     candidates.append(TARGETS_DIR / f"{name}.toml")
     for path in candidates:
         if path.is_file():
-            with open(path, "rb") as fh:
-                return tomllib.load(fh), path
+            try:
+                with open(path, "rb") as fh:
+                    return tomllib.load(fh), path
+            except (tomllib.TOMLDecodeError, OSError) as exc:
+                raise ConfigError(f"cannot read config {path}: {exc}") from exc
         if path is explicit:
-            raise SystemExit(f"config not found: {path}")
+            raise ConfigError(f"config not found: {path}")
     return {}, None

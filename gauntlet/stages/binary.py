@@ -53,6 +53,8 @@ def unpack(ctx: Run) -> list[Finding]:
         ctx.note(f"unpacked {shown} via {e['method']}: {e['files']} files")
     for w in m["warnings"]:
         ctx.note(f"unpack warning: {w}")
+        if "skipped unsafe path" not in w:     # a deliberately refused path is not a coverage gap; the rest are
+            ctx.mark_incomplete(f"unpack: {w}")
     if any(e["method"] == "pyinstaller" for e in m["extracted"]):
         ctx.note("PyInstaller bundle: Python code ships as bytecode (.pyc), which the code scanners cannot read. "
                  "Pass the project tree with --source to analyse the Python itself.")
@@ -193,7 +195,7 @@ def yara(ctx: Run) -> list[Finding]:
             url=str(meta.get("reference", "")), extra={"score": score, "tags": m["tags"]},
         ))
     if data["errors"]:
-        ctx.note(f"yara: {len(data['errors'])} file(s) could not be scanned (raw/yara.json)")
+        ctx.mark_incomplete(f"yara: {len(data['errors'])} file(s) could not be scanned (raw/yara.json)")
     ctx.log(f"yara     {len(files)} files, {len(findings)} matches")
     return findings
 
@@ -207,7 +209,7 @@ def capa(ctx: Run) -> list[Finding]:
         proc = _tools(ctx, ["sh", "-c", f'capa -q -j "$0" > "$1"', exe, out], ro=[exe], rw=[ctx.raw],
                       timeout=1800, log="capa.log")
         if proc.returncode != 0 or not out.exists() or out.stat().st_size == 0:
-            ctx.note(f"capa on {exe.name} failed (exit {proc.returncode}); see logs/capa.log")
+            ctx.mark_incomplete(f"capa on {exe.name} failed (exit {proc.returncode}); see logs/capa.log")
             continue
         rules = json.loads(out.read_text()).get("rules", {})
         caps = sorted(name for name, r in rules.items() if not r.get("meta", {}).get("lib"))

@@ -9,15 +9,16 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import dockerutil as d
 from .config import (CONFIG_HOME, DEFAULT_EXCLUDES, IMAGES, RUNS_HOME, SEVERITIES, SONAR_CREDS, SONAR_HOST_URL,
-                     TARGETS_DIR, TOOLS_DIR, TOOLS_IMAGE, VERSION, load_target_config)
+                     TARGETS_DIR, TOOLS_DIR, TOOLS_IMAGE, VERSION, ConfigError, load_target_config)
 from .context import Run, StageError
-from .findings import apply_accepts, at_least, counts, sort_key
+from .findings import apply_accepts, at_least, counts, sort_key, validate_accepts
 from .report import write_all
 from .stages import binary, gitleaks, policy, semgrep, sonar, trivy
 
@@ -35,6 +36,14 @@ STAGES = {
     "policy":   (policy.run,        lambda c: c.mode == "binary"),
 }
 
+# Exit codes (documented in the README; keep in sync)
+EXIT_OK = 0              # scan complete, no failed stages, nothing at or above --fail-on
+EXIT_FINDINGS = 1        # an open finding at or above --fail-on
+EXIT_USAGE = 2           # usage, configuration or setup error (nothing was scanned)
+EXIT_INCOMPLETE = 3      # a stage failed or the scan was incomplete (default; --lenient opts out)
+EXIT_INTERNAL = 4        # unexpected internal error in gauntlet itself (a bug; not a scan result)
+EXIT_INTERRUPTED = 130
+
 EXE_SUFFIXES = {".exe", ".dll", ".msi", ".apk", ".appimage", ".so", ".dylib", ".app", ".asar", ".zip", ".jar", ".deb", ".rpm"}
 
 
@@ -47,7 +56,7 @@ def say(msg: str = "") -> None:
 def cmd_setup(args) -> int:
     if shutil.which(d.engine()) is None:
         say("docker or podman is required (Arch: sudo pacman -S docker; Ubuntu server: apt install podman, rootless)")
-        return 2
+        return EXIT_USAGE
     for key, image in IMAGES.items():
         if args.no_sonar and key in ("sonarqube", "sonar-scanner"):
             continue
@@ -154,16 +163,27 @@ def _is_exe(p: Path) -> bool:
     return h[:2] == b"MZ" or h == b"\x7fELF"
 
 
+def exit_code(findings, results, incomplete, fail_on, lenient: bool) -> int:
+    """The scan gate. Findings at/above fail_on win; then failed or incomplete stages; else 0."""
+    if fail_on and any(at_least(f.severity, fail_on) for f in findings if not f.accepted):
+        return EXIT_FINDINGS
+    failed = [r for r in results if r["status"] == "failed"]
+    if (failed or incomplete) and not lenient:
+        return EXIT_INCOMPLETE
+    return EXIT_OK
+
+
 def cmd_scan(args) -> int:
     target = Path(args.target).expanduser().resolve()
     if not target.exists():
         say(f"no such target: {target}")
-        return 2
+        return EXIT_USAGE
     mode = args.mode or detect_mode(target)
     source = Path(args.source).expanduser().resolve() if args.source else (target if mode == "source" else None)
     name = args.name or (default_name(source) if mode == "source" else default_name(target))
     cfg, cfg_path = load_target_config(name, source, Path(args.config).expanduser() if args.config else None)
     name = args.name or cfg.get("name", name)
+    accept_warnings = validate_accepts(cfg.get("accept", []))     # ConfigError -> exit 2 before anything runs
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
     run_dir = Path(args.out).expanduser().resolve() if args.out else RUNS_HOME / name / stamp
@@ -184,7 +204,7 @@ def cmd_scan(args) -> int:
     unknown = ((only or set()) | skip) - set(STAGES)
     if unknown:
         say(f"unknown stage(s): {', '.join(sorted(unknown))}; stages are {', '.join(STAGES)}")
-        return 2
+        return EXIT_USAGE
 
     say(f"gauntlet {VERSION} · {name} · {mode} · {target}")
     if source and source != target:
@@ -205,9 +225,16 @@ def cmd_scan(args) -> int:
         try:
             found = fn(ctx)
             return {"name": stage, "status": "ok", "findings": len(found), "seconds": time.time() - st}, found
-        except (StageError, OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
-            ctx.log(f"{stage}: FAILED: {exc}")
-            return {"name": stage, "status": "failed", "error": str(exc)[:400], "findings": 0,
+        except Exception as exc:   # noqa: BLE001  a stage must never take the whole scan down or escape as a traceback
+            known = isinstance(exc, (StageError, OSError, subprocess.SubprocessError, ValueError, KeyError))
+            what = str(exc) if known else f"unexpected {type(exc).__name__}: {exc}"
+            ctx.log(f"{stage}: FAILED: {what}")
+            if not known:
+                try:
+                    (ctx.logs / f"{stage}.traceback").write_text(traceback.format_exc())
+                except OSError:
+                    pass
+            return {"name": stage, "status": "failed", "error": what[:400], "findings": 0,
                     "seconds": time.time() - st}, []
 
     order = list(STAGES)
@@ -218,13 +245,14 @@ def cmd_scan(args) -> int:
             results.append(res)
             findings += found
 
-    warnings = apply_accepts(findings, cfg.get("accept", []))
+    warnings = accept_warnings + apply_accepts(findings, cfg.get("accept", []))
     dur = time.time() - t0
     meta = {"name": name, "target": str(target), "mode": mode, "source": str(source) if source else "",
             "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t0)), "duration": f"{dur / 60:.1f} min",
             "version": VERSION, "config": str(cfg_path) if cfg_path else "", "deep": args.deep,
             "images": IMAGES, "tools_image": TOOLS_IMAGE}
-    doc = write_all(run_dir, meta, findings, results, ctx.notes, warnings)
+    meta["lenient"] = bool(args.lenient)
+    doc = write_all(run_dir, meta, findings, results, ctx.notes, warnings, incomplete=ctx.incomplete)
 
     latest = run_dir.parent / "latest"
     if not args.out:
@@ -237,10 +265,10 @@ def cmd_scan(args) -> int:
         webbrowser.open((run_dir / "report.html").as_uri())
 
     fail_on = args.fail_on or cfg.get("fail_on")
-    failed_stages = [r for r in results if r["status"] == "failed"]
-    if fail_on and any(at_least(f.severity, fail_on) for f in findings if not f.accepted):
-        return 1
-    return 3 if failed_stages and args.strict else 0
+    code = exit_code(findings, results, ctx.incomplete, fail_on, bool(args.lenient))
+    if args.lenient and code == EXIT_OK and (ctx.incomplete or any(r["status"] == "failed" for r in results)):
+        say("  --lenient: failed or incomplete stages did not change the exit code; do not treat this scan as clean")
+    return code
 
 
 def _print_summary(doc: dict, run_dir: Path) -> None:
@@ -250,6 +278,10 @@ def _print_summary(doc: dict, run_dir: Path) -> None:
     failed = [r["name"] for r in doc["stages"] if r["status"] == "failed"]
     if failed:
         say(f"  FAILED stages: {', '.join(failed)} (see {run_dir}/logs)")
+    if doc.get("incomplete"):
+        say(f"  INCOMPLETE scan: {len(doc['incomplete'])} coverage gap(s); the results above do not cover everything")
+        for msg in doc["incomplete"][:10]:
+            say(f"    - {msg}")
     top = [f for f in doc["findings"] if not f["accepted"] and f["severity"] in ("critical", "high")][:12]
     for f in top:
         loc = f["path"] + (f":{f['line']}" if f.get("line") else "")
@@ -311,7 +343,8 @@ exclude = [
 # [sonar.properties]
 # "sonar.python.version" = "3.12"
 
-# Known, deliberate findings. Every field is an optional glob except reason (required).
+# Known, deliberate findings. reason is required, plus at least one matching glob
+# (tool, category, rule, path, title, severity). Unknown keys are an error.
 # [[accept]]
 # tool = "gitleaks"
 # rule = "generic-api-key"
@@ -351,7 +384,7 @@ def cmd_selftest(args) -> int:
     with tempfile.TemporaryDirectory(prefix="gauntlet-selftest-") as tmp:
         ns = argparse.Namespace(target=str(fixture), source=None, name="gauntlet-selftest", config=None, mode="source",
                                 only=None, skip="sonar" if args.no_sonar else None, deep=False, fail_on=None,
-                                strict=False, out=tmp, open=False)
+                                strict=False, lenient=False, out=tmp, open=False)
         cmd_scan(ns)
         doc = json.loads((Path(tmp) / "findings.json").read_text())
     ok = True
@@ -385,7 +418,11 @@ def main(argv=None) -> int:
     s.add_argument("--skip", help="comma list of stages to skip")
     s.add_argument("--deep", action="store_true", help="also run capa capability analysis (slow)")
     s.add_argument("--fail-on", choices=SEVERITIES[:-1], help="exit 1 if an open finding is at/above this severity")
-    s.add_argument("--strict", action="store_true", help="exit 3 if any stage failed")
+    gate = s.add_mutually_exclusive_group()
+    gate.add_argument("--lenient", action="store_true",
+                      help="exit 0 even if a stage failed or the scan was incomplete (still reported)")
+    gate.add_argument("--strict", action="store_true",
+                      help="accepted for compatibility; failed or incomplete stages exit 3 by default since 0.2.0")
     s.add_argument("--out", help="run directory (default ~/.local/share/gauntlet/runs/<name>/<time>)")
     s.add_argument("--open", action="store_true", help="open the HTML report when done")
     s.set_defaults(fn=cmd_scan)
@@ -418,8 +455,13 @@ def main(argv=None) -> int:
     args = p.parse_args(argv)
     try:
         return args.fn(args)
-    except StageError as exc:
+    except (StageError, ConfigError) as exc:
         say(f"error: {exc}")
-        return 2
+        return EXIT_USAGE
     except KeyboardInterrupt:
-        return 130
+        return EXIT_INTERRUPTED
+    except Exception as exc:   # noqa: BLE001  a bug in gauntlet must not look like "findings found" (exit 1)
+        print(f"internal error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        traceback.print_exc()
+        print("gauntlet hit an unexpected internal error; this is a bug, not a scan result (exit 4)", file=sys.stderr)
+        return EXIT_INTERNAL

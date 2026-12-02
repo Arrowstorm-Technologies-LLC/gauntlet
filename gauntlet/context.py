@@ -38,6 +38,7 @@ class Run:
     verbose: bool = False
     binaries: list[Path] = field(default_factory=list)   # filled by the unpack stage
     notes: list[str] = field(default_factory=list)       # free-form lines for the report
+    incomplete: list[str] = field(default_factory=list)  # reasons the scan did not cover everything
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @property
@@ -76,6 +77,14 @@ class Run:
     def note(self, msg: str) -> None:
         with self._lock:
             self.notes.append(msg)
+
+    def mark_incomplete(self, msg: str) -> None:
+        """Record that part of the target was NOT analysed (skipped for size, timed out, unreadable).
+
+        Shown prominently in the report and counted by the default exit-code gate."""
+        with self._lock:
+            self.incomplete.append(msg)
+            self.notes.append(f"INCOMPLETE: {msg}")
 
     def log(self, msg: str) -> None:
         with self._lock:

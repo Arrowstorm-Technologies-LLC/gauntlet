@@ -44,6 +44,20 @@ def fetch_rules(packs: list[str], force: bool = False) -> list:
     return files
 
 
+def coverage_gaps(data: dict) -> list[str]:
+    """Reasons semgrep did not analyse everything: files over the size limit, timeouts, out-of-memory."""
+    gaps = []
+    big = [s for s in (data.get("paths") or {}).get("skipped") or []
+           if any(w in str(s.get("reason", "")).lower() for w in ("size", "big", "large"))]
+    if big:
+        gaps.append(f"{len(big)} file(s) skipped for size (over the 2 MB limit), e.g. {big[0].get('path', '?')}")
+    hard = [e for e in data.get("errors") or []
+            if any(w in str(e.get("type", "")).lower() for w in ("timeout", "memory"))]
+    if hard:
+        gaps.append(f"{len(hard)} rule/file check(s) hit a timeout or memory limit")
+    return gaps
+
+
 def run(ctx: Run) -> list[Finding]:
     cfg = ctx.cfg.get("semgrep", {})
     rules = fetch_rules(cfg.get("packs", DEFAULT_SEMGREP_PACKS))
@@ -90,6 +104,8 @@ def run(ctx: Run) -> list[Finding]:
         errs = [e for e in data.get("errors", []) if e.get("level") == "error"]
         if errs:
             ctx.note(f"semgrep ({root.label}): {len(errs)} file(s) could not be parsed (see raw/semgrep-{root.label}.json)")
+        for gap in coverage_gaps(data):
+            ctx.mark_incomplete(f"semgrep ({root.label}): {gap}")
         n = len(data.get("paths", {}).get("scanned", []))
         ctx.log(f"semgrep  {root.label}: {n} files, {len(data.get('results', []))} results")
     return findings
