@@ -1,0 +1,55 @@
+# Example gauntlet config. Save as <project>/.gauntlet.toml, or privately as
+# ~/.config/gauntlet/targets/<name>.toml, or pass it with --config.
+#   gauntlet scan dist/myapp.exe --source ~/projects/myapp --name myapp --config examples/example.toml
+name = "myapp"
+
+# Fail the run (exit 1) when an open finding is at or above this severity.
+fail_on = "high"
+
+# Paths the code scanners skip (gitignore-style globs, relative to the project root).
+exclude = [
+  "tmp/**",          # scratch files and backups
+  "dist/**",         # built binaries (scan those as the target instead)
+  "web/vendor/**",   # third-party libraries copied in
+  "web/assets/**",   # models, textures, audio
+]
+
+# --- policy for the shipped artifact --------------------------------------------
+[[require]]
+path = "**/_license_gate.pyc"
+severity = "high"
+title = "License gate not compiled in"
+reason = "The build script embeds the license check; without it the app runs ungated."
+
+[[forbid]]
+path = "**/keygen*"
+severity = "high"
+title = "Key generator shipped inside a customer build"
+
+# --- secrets ----------------------------------------------------------------------
+# A bare secret file has no `key = ...` context, so the default rules cannot see it.
+[[gitleaks.rules]]
+id = "myapp-shared-secret"
+description = "Shared signing secret"
+path = '''(^|/)\.signing-secret$'''
+regex = '''[A-Za-z0-9_\-+/=]{32,}'''
+
+# --- known, deliberate findings -------------------------------------------------
+[[accept]]
+tool = "gitleaks"
+rule = "myapp-shared-secret"
+path = ".signing-secret"
+reason = "Committed on purpose: shared symmetric secret, documented trade-off"
+expires = 2027-06-01
+
+[[accept]]
+tool = "gitleaks"
+rule = "generic-api-key"
+path = "web/sw.js"
+reason = "BUMP_TOKEN is a service-worker cache-bust string, not a credential"
+
+[[accept]]
+tool = "gitleaks"
+rule = "generic-api-key"
+path = ["**/scene_pack.json", "scripts/test/scene-*.test.mjs"]
+reason = "viewpointKey values are scene identifiers, not credentials"
